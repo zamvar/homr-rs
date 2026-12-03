@@ -1,0 +1,13 @@
+[package]
+name = "cantica-homr"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+license = "AGPL-3.0-only"
+
+[dependencies]
+homr-rs = { git = "https://github.com/pzfreo/homr-rs.git", rev = "5a781a1b77e9a767c1769209b5141fdf3a493630" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+roxmltree = "0.21"
+serde_json = "1"
+tempfile = "3"
