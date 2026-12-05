@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod lyrics;
+
 use homr_rs::{
     decoder::Decoder,
     encoder::Encoder,
@@ -43,7 +45,11 @@ struct Models {
 }
 
 impl Models {
-    fn read_page(&self, path: &Path) -> Result<Vec<Value>> {
+    fn read_page(
+        &self,
+        path: &Path,
+        lyric_export: Option<(&lyrics::TextPage, &Path)>,
+    ) -> Result<Vec<Value>> {
         let image = image::open(path)?.into_rgb8();
         let (width, height) = image.dimensions();
         let mut pixels = image.into_raw();
@@ -97,7 +103,37 @@ impl Models {
                 .filter_map(|step| step.symbol(&self.vocabulary))
                 .collect())
         })?;
-        notes_from_xml(&xml, width.into(), height.into())
+        let notes = notes_from_xml(&xml, width.into(), height.into())?;
+        if let Some((text, destination)) = lyric_export {
+            let bands: Vec<_> = staffs
+                .iter()
+                .flat_map(|group| &group.staffs)
+                .flat_map(|staff| match &staff.halves {
+                    Some(halves) => vec![&halves.0, &halves.1],
+                    None => vec![staff],
+                })
+                .filter_map(|staff| {
+                    let (top, bottom) = staff_lines_at(staff, (staff.min_x + staff.max_x) / 2.0)?;
+                    let (left, top) = mapping.apply((staff.min_x, top));
+                    let (right, bottom) = mapping.apply((staff.max_x, bottom));
+                    Some(lyrics::StaffBand {
+                        left: left / f64::from(width),
+                        right: right / f64::from(width),
+                        top: top / f64::from(height),
+                        bottom: bottom / f64::from(height),
+                    })
+                })
+                .collect();
+            let export = lyrics::add_lyrics(&xml, text, &bands, width.into(), height.into())
+                .and_then(|enriched| Ok(fs::write(destination, enriched)?));
+            if let Err(error) = export {
+                eprintln!(
+                    "Could not export MusicXML to {}: {error}",
+                    destination.display()
+                );
+            }
+        }
+        Ok(notes)
     }
 }
 
@@ -419,8 +455,12 @@ fn notes_from_xml(xml: &str, width: f64, height: f64) -> Result<Vec<Value>> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let [pdf, segmentation, encoder, decoder] = args.as_slice() else {
-        return Err("Usage: cantica-homr SCORE.pdf SEGNET.onnx ENCODER.onnx DECODER.onnx".into());
+    let (pdf, segmentation, encoder, decoder, lyrics_dir) = match args.as_slice() {
+        [pdf, segmentation, encoder, decoder] => (pdf, segmentation, encoder, decoder, None),
+        [pdf, segmentation, encoder, decoder, flag, dir] if flag == "--lyrics-dir" => {
+            (pdf, segmentation, encoder, decoder, Some(Path::new(dir)))
+        }
+        _ => return Err("Usage: cantica-homr SCORE.pdf SEGNET.onnx ENCODER.onnx DECODER.onnx [--lyrics-dir DIR]".into()),
     };
     let models = Models {
         segmentation: Segnet::from_onnx(&fs::read(segmentation)?)?,
@@ -469,6 +509,21 @@ fn main() -> Result<()> {
         }
     }
     let total = files.len();
+    let lyric_export = lyrics_dir.and_then(|directory| {
+        match lyrics::read_pdf(&pdf_path).and_then(|pages| {
+            if pages.len() != total {
+                return Err("PDF text page count does not match rasterized page count".into());
+            }
+            fs::create_dir_all(directory)?;
+            Ok((directory, pages))
+        }) {
+            Ok(export) => Some(export),
+            Err(error) => {
+                eprintln!("Could not prepare MusicXML lyric export: {error}");
+                None
+            }
+        }
+    });
     let workers = env::var("HOMR_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -495,7 +550,18 @@ fn main() -> Result<()> {
                     break;
                 }
                 let started = Instant::now();
-                match models_ref.read_page(&files_ref[index].path()) {
+                let destination = lyric_export.as_ref().map(|(dir, pages)| {
+                    (
+                        &pages[index],
+                        dir.join(format!("page-{}.musicxml", index + 1)),
+                    )
+                });
+                match models_ref.read_page(
+                    &files_ref[index].path(),
+                    destination
+                        .as_ref()
+                        .map(|(text, path)| (*text, path.as_path())),
+                ) {
                     Ok(notes) => {
                         eprintln!(
                             "Page {}/{total} done ({} notes, {:.1}s)",

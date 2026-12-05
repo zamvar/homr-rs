@@ -78,6 +78,26 @@ header. Choices apply to the open score. When a score has no homr-rs map,
 the viewer reports that the map is unavailable. The VPS service produces
 a new map when the source PDF changes.
 
+## Export MusicXML with lyrics
+
+The PDF must have selectable text, and Poppler's `pdftotext` must be installed.
+Run the adapter with an explicit export directory:
+
+```sh
+cargo run --locked --release -- score.pdf segnet.onnx encoder.onnx decoder.onnx \
+  --lyrics-dir ./musicxml > score.notemap.json
+```
+
+This writes one `page-N.musicxml` file per recognized page. Syllables from the
+PDF text layer are matched by position to a nearby note. Ambiguous placements
+are skipped. Scanned PDFs without a text layer produce MusicXML without lyrics.
+Review the export for verse alignment and syllables sung across several notes.
+
+The optional export takes place after note-map generation for each page.
+PM2 uses the standard command without the export flag. Both commands keep
+the same note-map JSON on stdout, and lyric extraction or file-write failures
+are reported separately on stderr.
+
 Inference runs on the machine hosting the executable. This directory and its upstream dependency are
 licensed under AGPL-3.0-only.
 
