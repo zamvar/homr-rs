@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { access, mkdtemp, rm } from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,9 +6,44 @@ import { join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { promisify } from 'node:util';
 
-const run = promisify(execFile);
+function runBinary(cmd, args, { signal, timeout, maxBuffer }) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(cmd, args, {
+      stdio: ['ignore', 'pipe', 'inherit'],
+      signal,
+    });
+    const chunks = [];
+    let bytes = 0;
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) rejectPromise(err);
+      else resolvePromise(value);
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      finish(new Error(`Timed out after ${timeout / 1000}s`));
+    }, timeout);
+
+    child.stdout.on('data', chunk => {
+      bytes += chunk.length;
+      if (bytes > maxBuffer) {
+        child.kill('SIGTERM');
+        finish(new Error('stdout maxBuffer exceeded'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.on('error', err => finish(err));
+    child.on('close', (code, sig) => {
+      if (code === 0) finish(null, { stdout: Buffer.concat(chunks).toString('utf8') });
+      else finish(new Error(`exited with code ${code ?? 'null'}${sig ? ` (${sig})` : ''}`));
+    });
+  });
+}
 
 function required(name) {
   const value = process.env[name]?.trim();
@@ -34,6 +69,15 @@ const [binary, ...models] = ['HOMR_BINARY', 'HOMR_SEGNET', 'HOMR_ENCODER', 'HOMR
 await Promise.all([binary, ...models].map(file => access(file)));
 const pollInterval = seconds('HOMR_POLL_SECONDS');
 const jobTimeout = seconds('HOMR_JOB_TIMEOUT_SECONDS');
+const maxAttempts = (() => {
+  const raw = process.env.HOMR_MAX_ATTEMPTS?.trim();
+  if (!raw) return 3;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 100) {
+    throw new Error('HOMR_MAX_ATTEMPTS must be between 1 and 100');
+  }
+  return value;
+})();
 
 const shutdown = new AbortController();
 for (const signal of ['SIGINT', 'SIGTERM']) {
@@ -60,10 +104,11 @@ async function callWorker(route, params, options = {}) {
 async function processJob(job) {
   const dir = await mkdtemp(join(tmpdir(), 'cantica-homr-'));
   try {
+    console.log(`Starting homr-rs for ${job.key}`);
     const pdf = join(dir, 'score.pdf');
     const response = await callWorker('pdf', job);
     await pipeline(Readable.fromWeb(response.body), createWriteStream(pdf));
-    const { stdout } = await run(binary, [pdf, ...models], {
+    const { stdout } = await runBinary(binary, [pdf, ...models], {
       signal: shutdown.signal,
       timeout: jobTimeout,
       maxBuffer: 8 * 1024 * 1024,
@@ -88,7 +133,9 @@ async function poll() {
     for (const job of page.jobs) {
       if (shutdown.signal.aborted) return;
       const prior = failures.get(job.key);
-      if (prior?.etag === job.etag && prior.retryAt > Date.now()) continue;
+      if (prior?.etag === job.etag && (prior.attempts >= maxAttempts || prior.retryAt > Date.now())) {
+        continue;
+      }
       try {
         await processJob(job);
       } catch (error) {
@@ -99,7 +146,15 @@ async function poll() {
           attempts,
           retryAt: Date.now() + Math.min(3600000, pollInterval * 2 ** Math.min(attempts, 10)),
         });
-        console.error(`homr-rs failed for ${job.key}: ${error.message}`);
+        if (attempts >= maxAttempts) {
+          console.error(
+            `homr-rs giving up on ${job.key} (etag ${job.etag}) after ${attempts} attempts: ${error.message}`
+          );
+        } else {
+          console.error(
+            `homr-rs failed for ${job.key} (attempt ${attempts}/${maxAttempts}): ${error.message}`
+          );
+        }
       }
     }
     cursor = page.cursor;
